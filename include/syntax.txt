@@ -1,0 +1,215 @@
+void led_init(void);           Declare it in Led.h. The semicolon matters.
+
+uint8_t command = LED_OFF;     One byte. Use for an I2C command.
+
+uint32_t distance_cm = 0U;     Unsigned whole number. Use for distance or time.
+
+bool valid = false;            A yes/no result.
+if (command == LED_BLINK)      Compare. A single = assigns instead.
+if (!valid)                    True when valid is false.
+return;                        Leave a void function.
+return false;                  Leave a bool function and report failure.
+
+Shared names from LedProtocol.h:
+    constexpr uint8_t I2C_ADDRESS = 0x08U;   // 7-bit address
+    constexpr uint8_t LED_OFF     = 0U;      // command byte
+    constexpr uint8_t LED_BLINK   = 1U;      // command byte
+
+
+    constexpr uint8_t LED_PIN = LED_BUILTIN;
+    constexpr uint32_t BLINK_INTERVAL_MS = 250U;
+
+
+led_init() and led_off():
+    pinMode(LED_PIN, OUTPUT);             Configure the built-in LED pin.
+    digitalWrite(LED_PIN, HIGH);          Turn it on.
+    digitalWrite(LED_PIN, LOW);           Turn it off.
+
+led_update():
+    static bool ledOn = false;            Remembers its value between calls.
+    static uint32_t lastToggle = 0U;      Remembers the previous change.
+    uint32_t now = millis();              Current time in milliseconds.
+    now - lastToggle >= BLINK_INTERVAL_MS  Has the interval passed?
+    lastToggle = now;                     Record when the change happened.
+    ledOn = !ledOn;                       Flip the saved state.
+    digitalWrite(LED_PIN, ledOn ? HIGH : LOW);
+
+    condition ? a : b   means "use a if true, otherwise use b".
+    A toggle every 250 ms gives one complete ON/OFF cycle every 500 ms.
+    When the command is LED_OFF, keep the LED low instead of toggling.
+
+
+i2c_receiver_init():
+    Wire.begin(I2C_ADDRESS);           Listen at the unshifted address 0x08.
+    Wire.onReceive(receive_command);   Register the function NAME, no ().
+
+receive_command(int byte_count):
+    void receive_command(int byte_count)   Signature expected by Wire.
+    byte_count == 1                        Is this a one-byte message?
+    Wire.available() > 0                   Is another byte waiting?
+    int incoming = Wire.read();            Reads one byte, or -1 if empty.
+
+    Store the command for led_update() to use. For a one-byte variable shared
+    between the receive interrupt and loop(), declare it once at file scope
+    in Led.cpp, outside the functions:
+    volatile uint8_t latestCommand = LED_OFF;
+
+    Check the byte before saving it. Drain unexpected extra bytes. Keep the
+    callback short: do not blink, use delay(), or print inside the callback.
+    In led_update(), copy latestCommand into a local byte before checking it.
+
+Why no parentheses? receive_command is the function you give to Wire.
+Wire calls it later and supplies the number of bytes received.
+
+4. STM32 | STARTUP AND HAL SYNTAX
+---------------------------------
+In Sensor.h: #include "stm32f4xx_hal.h" and #include "LedProtocol.h".
+The STM32 uses int main(void) and while (1), not Arduino setup() and loop().
+
+    HAL_Init();                         Initialize HAL, not your peripherals.
+    HAL_GetTick()                       Milliseconds since the tick started.
+    HAL_Delay(100U);                    Wait 100 milliseconds, NOT 100 us.
+    extern "C" void SysTick_Handler(void)   C++ interrupt handler signature.
+    HAL_IncTick();                      Advance the HAL tick in that handler.
+
+For this plain PlatformIO STM32Cube project, supply the SysTick handler once
+if no other file does. With the default 1 ms time base, a missing tick can
+leave HAL_Delay() and HAL timeouts stuck. Do not duplicate a generated handler.
+
+HAL handles: put the extern declarations in Sensor.h. Define each handle
+ONCE in Sensor.cpp, outside the functions:
+    I2C_HandleTypeDef hi2c1 = {};
+    TIM_HandleTypeDef htim2 = {};
+
+    hi2c1.Init.ClockSpeed    Use . to access a field of a structure.
+    &hi2c1                    Give HAL the memory address of that structure.
+    &command                  Give HAL a pointer to the byte you want to send.
+    uint32_t* distance_cm     This parameter points to a uint32_t.
+    *distance_cm = value;     Write a result back through a valid pointer.
+
+5. STM32 | GPIO AND I2C
+-----------------------
+Names used below: TRIG_PORT and ECHO_PORT mean GPIOA; I2C_PORT means GPIOB.
+Use the spelling from Sensor.h if your names differ. On this board the HAL
+pin masks are GPIO_PIN_8 for TRIG and SCL, GPIO_PIN_9 for ECHO and SDA.
+The port distinguishes PA8 from PB8 and PA9 from PB9.
+
+gpio_init() and i2c_init() - enable clocks before configuring hardware:
+    __HAL_RCC_GPIOA_CLK_ENABLE();       Sensor pins
+    __HAL_RCC_GPIOB_CLK_ENABLE();       I2C pins
+    __HAL_RCC_I2C1_CLK_ENABLE();        I2C peripheral
+
+GPIO syntax:
+    GPIO_InitTypeDef pin = {};          Start with zeroed settings.
+    pin.Pin = TRIG_PIN;                 Select a pin using your header.
+    pin.Mode = GPIO_MODE_OUTPUT_PP;     Push-pull output for TRIG.
+    pin.Pull = GPIO_NOPULL;             No internal pull-up or pull-down.
+    pin.Speed = GPIO_SPEED_FREQ_LOW;    Output speed setting.
+    HAL_GPIO_Init(TRIG_PORT, &pin);     Apply the settings to the port.
+
+    ECHO: use ECHO_PIN, GPIO_MODE_INPUT and ECHO_PORT.
+    I2C:  pin.Pin = I2C_SCL_PIN | I2C_SDA_PIN;  // select both pins
+          pin.Mode = GPIO_MODE_AF_OD;           // alternate, open-drain
+          pin.Alternate = GPIO_AF4_I2C1;
+          pin.Speed = GPIO_SPEED_FREQ_HIGH;
+          Use GPIO_NOPULL with appropriate external bus pull-ups.
+          Apply to I2C_PORT, not TRIG_PORT.
+
+I2C settings to look up and fill in before HAL_I2C_Init():
+    hi2c1.Instance                 I2C1
+    hi2c1.Init.ClockSpeed          100000U (100 kHz)
+    hi2c1.Init.DutyCycle           I2C_DUTYCYCLE_2
+    hi2c1.Init.OwnAddress1         0U (not the Mega's address)
+    hi2c1.Init.AddressingMode      I2C_ADDRESSINGMODE_7BIT
+    hi2c1.Init.DualAddressMode     I2C_DUALADDRESS_DISABLE
+    hi2c1.Init.OwnAddress2         0U
+    hi2c1.Init.GeneralCallMode     I2C_GENERALCALL_DISABLE
+    hi2c1.Init.NoStretchMode       I2C_NOSTRETCH_DISABLE
+
+    HAL_I2C_Init(&hi2c1)           Apply your settings and check the result.
+
+i2c_send_command(uint8_t command):
+    HAL_StatusTypeDef status;       Stores the HAL return value.
+    HAL_I2C_IsDeviceReady(&hi2c1, I2C_ADDRESS << 1, 3U, 20U)
+                                      Probe: 3 attempts, 20 ms timeout argument.
+    HAL_I2C_Master_Transmit(&hi2c1, I2C_ADDRESS << 1, &command, 1U, 20U)
+                                      Handle, address, data pointer, bytes, timeout.
+    status == HAL_OK                  Did the call succeed?
+    HAL_I2C_GetError(&hi2c1)          Read error details if the call failed.
+
+Do not change the shared address. Wire uses 0x08. STM32F4 HAL expects
+0x08 << 1, which is 0x10. This shift applies to the address, not the command.
+An ACK means a device acknowledged the transfer, not that the LED blinked.
+
+First I2C test: send LED_BLINK and LED_OFF manually before adding the sensor.
+
+6. STM32 | SENSOR TIMING (DO THIS LAST)
+---------------------------------------
+timer2_init() and delay_us():
+    __HAL_RCC_TIM2_CLK_ENABLE();             Enable the timer.
+    htim2.Instance = TIM2;                   Select TIM2.
+    htim2.Init.Prescaler                     Timer clock / 1,000,000 - 1.
+    htim2.Init.CounterMode                   TIM_COUNTERMODE_UP
+    htim2.Init.Period                        0xFFFFFFFFU for 32-bit TIM2
+    htim2.Init.ClockDivision                 TIM_CLOCKDIVISION_DIV1
+    HAL_TIM_Base_Init(&htim2)                Apply settings.
+    HAL_TIM_Base_Start(&htim2)               Start counting.
+    __HAL_TIM_GET_COUNTER(&htim2)            Read the current count.
+    uint32_t elapsed = now - start;          Unsigned elapsed timer ticks.
+
+A 1 MHz counter gives 1 tick per microsecond. With a 16 MHz TIM2 clock,
+PSC = 15. Check the actual clock if you change the clock tree. TIM2 is
+on APB1; with the default timer clock selection its clock is PCLK1 when
+the APB1 divider is 1, otherwise twice PCLK1.
+
+sensor_trigger() and sensor_read_distance_cm():
+    HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_SET);     TRIG high
+    HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_RESET);   TRIG low
+    HAL_GPIO_ReadPin(ECHO_PORT, ECHO_PIN)                    Read ECHO
+    GPIO_PIN_SET / GPIO_PIN_RESET                            High / low
+    uint32_t pulse_us = fall - rise;         Length of ECHO high at 1 MHz.
+    uint32_t cm = pulse_us / 58U;            Approximate HC-SR04 distance.
+    sensor_read_distance_cm(&distance_cm)    Pass a variable for the result.
+
+For an HC-SR04: trigger high for at least 10 us, not 10 ms. Time out BOTH
+waits (rising and falling edges), e.g. after 30,000 us each. A timeout
+is NOT a zero-centimetre reading. Allow more than 60 ms between triggers.
+
+Pin reminder for NUCLEO-F401RE and Mega 2560:
+    Nucleo D15 / PB8  SCL   <->  Mega D21 / SCL
+    Nucleo D14 / PB9  SDA   <->  Mega D20 / SDA
+    Nucleo D7  / PA8  TRIG  -->  sensor TRIG
+    Nucleo D8  / PA9  ECHO  <--  divider midpoint, not raw 5 V ECHO
+    Common GND for all three. Do not tie the boards' USB power rails together.
+
+7. WINDOWS TERMINAL | NOT C++ CODE
+----------------------------------
+Run these from the folder containing platformio.ini. Save files first.
+
+    pio run -e mega                Build only the Mega.
+    pio run -e stm32               Build only the Nucleo.
+    pio run -e mega -e stm32       Build both explicitly.
+    pio device list                Find the Mega's COM port.
+    pio run -e mega -t upload      Upload only to the Mega.
+    pio run -e stm32 -t upload     Upload only to the Nucleo.
+
+If the Mega uses COM7, for example: pio run -e mega -t upload --upload-port COM7
+
+    No such file or directory    Check spelling, include path and environment.
+    Undefined reference          A function was called but its body wasn't linked.
+    Multiple definition          Check for a variable or function defined twice.
+
+8. REFERENCES
+-------------
+STM32F4 HAL manual (search for each HAL function name):
+https://www.st.com/resource/en/user_manual/dm00105879-description-of-stm32f4-haland-ll-drivers-stmicroelectronics.pdf
+Nucleo board pins, UM1724, Table 16:
+https://www.st.com/resource/en/user_manual/dm00105823.pdf
+Arduino Wire:
+https://docs.arduino.cc/language-reference/en/functions/communication/wire/
+Arduino nonblocking blink:
+https://docs.arduino.cc/built-in-examples/digital/BlinkWithoutDelay/
+HC-SR04 timing:
+https://cdn.sparkfun.com/datasheets/Sensors/Proximity/HCSR04.pdf
+PlatformIO commands:
+https://docs.platformio.org/en/latest/core/userguide/cmd_run.html
